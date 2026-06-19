@@ -7,6 +7,7 @@ These are used by subagents to read, write, search, and execute commands.
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import os
 import fnmatch
@@ -41,7 +42,38 @@ class RalphFilesystemToolKit(ToolKit):
         """
         super().__init__(**kwargs)
         self.workspace = Path(workspace).resolve()
-    
+        self._workspace_str = str(self.workspace)
+
+    def _validate_command_paths(self, command: str) -> None:
+        """Reject command tokens that reference absolute paths outside the workspace.
+
+        This enforces the same workspace boundary as _validate_path() for shell
+        commands, preventing LLM agents from escaping the sandbox via run_command.
+        Tokens that look like system-binary paths (/usr/, /bin/, /sbin/, /lib/)
+        are always allowed; all other absolute paths must be inside self.workspace.
+
+        Note: Shell variable expansion ($HOME, ~) and process substitution are not
+        intercepted.  For complete isolation use OS-level sandboxing.
+
+        Raises:
+            ValueError: If a command token points outside the workspace.
+        """
+        SAFE_SYSTEM_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/")
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            return  # unparseable — let subprocess reject it
+        for token in tokens:
+            # Handle curl-style @/path/to/file data-file tokens
+            path_part = token.lstrip("@")
+            if path_part.startswith("/") and not path_part.startswith(self._workspace_str):
+                if not any(path_part.startswith(p) for p in SAFE_SYSTEM_PREFIXES):
+                    raise ValueError(
+                        f"run_command: path '{path_part}' is outside workspace "
+                        f"'{self.workspace}'. Use a relative path or "
+                        f"allow_outside_workspace=True to override."
+                    )
+
     def _validate_path(self, path: str) -> Path:
         """
         Validate and resolve path within workspace.
@@ -417,17 +449,33 @@ class RalphFilesystemToolKit(ToolKit):
         self,
         command: str,
         timeout: int = 60,
+        allow_outside_workspace: bool = False,
     ) -> str:
         """
-        Run a shell command in the workspace.
-        
+        Run a shell command with cwd set to the workspace directory.
+
+        By default, command tokens that reference absolute paths outside the
+        workspace are rejected to maintain consistency with the path-validation
+        enforced by read_file, write_file, edit_file, and other methods in this
+        toolkit.  System binary paths (/usr/, /bin/, /sbin/, /lib/) are always
+        allowed.
+
+        Set allow_outside_workspace=True only when you explicitly need to
+        access files outside the workspace.
+
         Args:
             command: Shell command to execute
             timeout: Maximum execution time in seconds
-        
+            allow_outside_workspace: Skip workspace-path validation (default False)
+
         Returns:
             Command output (stdout and stderr)
         """
+        if not allow_outside_workspace:
+            try:
+                self._validate_command_paths(command)
+            except ValueError as e:
+                return f"Error: {e}"
         try:
             result = subprocess.run(
                 command,
