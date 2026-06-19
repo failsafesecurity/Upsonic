@@ -78,27 +78,55 @@ class AutonomousShellToolKit(ToolKit):
             "mkfs",
             "dd if=/dev/zero",
         ]
-    
+        # Block network-access and remote-execution commands by default.
+        # These are the most common data-exfiltration and reverse-shell vectors
+        # when an agent is manipulated via prompt injection.
+        # Set to [] explicitly to allow network commands.
+        self._default_blocked_base_cmds: List[str] = (
+            [
+                "curl", "wget", "nc", "ncat", "netcat", "nmap",
+                "ssh", "scp", "rsync",
+            ]
+            if blocked_commands is None and allowed_commands is None
+            else []
+        )
+
     def _validate_command(self, command: str) -> Optional[str]:
         """
         Validate command against security rules.
-        
+
         Returns:
             Error message if command is blocked, None if allowed
         """
+        import shlex
+
         cmd_lower = command.lower().strip()
-        
+
+        # 1. Substring blocklist for catastrophic patterns
         for blocked in self.blocked_commands:
             if blocked.lower() in cmd_lower:
                 return f"Command blocked for security: contains '{blocked}'"
-        
-        if self.allowed_commands is not None:
+
+        # 2. Parse command into tokens for base-command checks
+        try:
+            cmd_parts = shlex.split(command)
+        except ValueError:
             cmd_parts = command.split()
-            if cmd_parts:
-                base_cmd = cmd_parts[0]
-                if base_cmd not in self.allowed_commands:
-                    return f"Command not in allowed list: '{base_cmd}'"
-        
+        base_cmd = cmd_parts[0].lower() if cmd_parts else ""
+
+        # 3. Network/exfiltration command blocklist (default on when no custom lists set)
+        if base_cmd in self._default_blocked_base_cmds:
+            return (
+                f"Command '{base_cmd}' is blocked by default to reduce prompt-injection "
+                f"risk (data exfiltration, remote access). Pass blocked_commands=[] to "
+                f"allow network commands explicitly."
+            )
+
+        # 4. Allowlist check (if configured)
+        if self.allowed_commands is not None:
+            if base_cmd not in self.allowed_commands:
+                return f"Command not in allowed list: '{base_cmd}'"
+
         return None
     
     # Subprocess owns its own timeout; outer wait_for duplicates it and
